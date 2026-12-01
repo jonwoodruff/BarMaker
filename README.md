@@ -49,9 +49,9 @@ Computer keys map chromatically from the selected range: `A W S E D F T G Y H U 
 
 ## Voice input and pitch plugins
 
-The default `PitchyInput` uses **Pitchy 4.1.0**, the McLeod Pitch Method, an analyser, confidence/volume gating, short stabilization, and silence-based note releases. This supports a single hummed or sung melody, not chords, polyphonic recordings, or automatic lyrics. A breath or a clear gap between repeated "doo" syllables helps distinguish two notes of the same pitch; an uninterrupted hum becomes a held note. Pitch estimation can produce octave or articulation errors, so always check/edit the result. The supported note range is C2–B6.
+The default `YinInput` estimates several plausible pitches from each microphone frame using YIN's normalized difference function. When the take ends, two passes choose a continuous pitch path and segment it into stable notes before rhythm quantization. The method takes inspiration from [pYIN](https://www.eecs.qmul.ac.uk/~simond/pub/2014/MauchDixon-PYIN-ICASSP2014.pdf) and [Tony](https://www.eecs.qmul.ac.uk/~simond/pub/2015/MauchEtAl-TENOR2015-Tony.pdf). A local signal estimate lets soft notes through, and context helps prevent a momentary pitch wobble from becoming an extra note. The supported range is C2–B6. This works on one voice at a time. Leave a short gap between repeated notes and review the resulting ABC.
 
-Microphone input requires HTTPS or localhost and asks permission only when a voice take is started. Captured audio is analysed locally and is not retained or uploaded. Use headphones or mute audible clicks to keep the microphone from hearing the metronome. Tracks and processing are stopped on cancellation, completion, denied/late permission, component removal, hidden tabs, or page exit. Audio-device startup latency and microphone latency can affect the captured rhythm; grid snapping helps, but this is not a studio transcription tool.
+Microphone input requires HTTPS or localhost. Audio is analysed in the browser and released when the take ends or is cancelled. The visual metronome stays on, and audible clicks are off by default in voice mode to avoid speaker bleed. Use headphones if you enable them. If no clear pitch is heard, the previous snippet is preserved. Hardware latency and room noise can still affect the result.
 
 Replace the pitch source without changing the widget:
 
@@ -68,7 +68,7 @@ widget.pitchSourceFactory = () => ({
 });
 ```
 
-The detector must report silence (zero frequency/volume) as well as notes. Plugin frames go through the same stable-note tracker. Synthetic pitch tests verify the default detector on pure and harmonic tones; a real device/room still needs musical listening tests.
+The detector must report silence (zero frequency/volume) as well as notes. Plugin frames go through the same phrase decoder. Tests cover low volume, vibrato, octave jumps, rearticulated notes, noise, and a simulated browser microphone. The legacy Pitchy detector remains available to hosts that explicitly select it.
 
 ## Component API
 
@@ -90,7 +90,7 @@ maker.addEventListener('snippet-change', ({detail}) => {
 });
 ```
 
-Configure or replace output while idle. Attributes `meter`, `tempo`, `bars`, `grid`, `count-in="false"`, and `input-mode="screen|computer|microphone"` can initialize the widget. Removal releases its resources; it can be reattached. Standalone exports also include the pure music conversion functions, `PitchTracker`, `PitchyInput`, `AudioEngine`, `sequenceFromABC`, and `playABC`. `playABC(abc)` returns a stop function after playback has started.
+Configure or replace output while idle. Attributes `meter`, `tempo`, `bars`, `grid`, `count-in="false"`, and `input-mode="screen|computer|microphone"` can initialize the widget. Removal releases its resources; it can be reattached. Standalone exports also include the pure music conversion functions, `YinInput`, `PitchTracker`, `PitchyInput`, `AudioEngine`, `sequenceFromABC`, and `playABC`. `playABC(abc)` returns a stop function after playback has started.
 
 ## Tests
 

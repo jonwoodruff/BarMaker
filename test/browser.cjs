@@ -48,15 +48,45 @@ const root=path.resolve(__dirname,'..');
   await widget.locator('[data-ui=record]').click();await page.waitForFunction(()=>document.querySelector('bar-maker').state==='idle');
   assert.match(await output.inputValue(),/[\n ]A\d?/);assert(await page.evaluate(()=>window.pluginStopped));
   console.log('PASS injected microphone pitch plugin records a stable A4 and releases capture');
-  // Exercise real getUserMedia + Pitchy with Chrome's fake microphone, never the user's device.
+  // Exercise real getUserMedia + YIN with Chrome's fake microphone, never the user's device.
   await page.evaluate(async()=>{
-    const {PitchyInput}=await import('/src/index.js');const original=navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);window.streams=[];
+    const {YinInput}=await import('/src/index.js');const original=navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);window.streams=[];
     navigator.mediaDevices.getUserMedia=async constraints=>{const stream=await original(constraints);window.streams.push(stream);return stream;};
-    document.querySelector('bar-maker').pitchSourceFactory=()=>new PitchyInput();
+    document.querySelector('bar-maker').pitchSourceFactory=()=>new YinInput();
   });
   await widget.locator('[data-ui=record]').click();await page.waitForFunction(()=>document.querySelector('bar-maker').state==='recording');await page.waitForTimeout(250);await widget.locator('[data-ui=cancel]').click();
   assert(await page.evaluate(()=>window.streams.every(s=>s.getTracks().every(t=>t.readyState==='ended'))));
   console.log('PASS real microphone pipeline with simulated device and track cleanup');
+
+  // Feed a quiet, timed phrase through the real microphone analyser.
+  assert.equal(await widget.locator('[data-ui=clicks]').isChecked(),false);
+  await page.evaluate(()=>{
+    const widget=document.querySelector('bar-maker');
+    navigator.mediaDevices.getUserMedia=async ()=>{
+      const context=widget._engine.context;
+      const input=context.createMediaStreamDestination();
+      const begin=context.currentTime+.17;
+      for(const [frequency,offset] of [[220,0],[369.994,.49]]) {
+        const source=context.createOscillator();
+        const gain=context.createGain();
+        source.frequency.value=frequency;
+        gain.gain.value=.008;
+        source.connect(gain).connect(input);
+        source.start(begin+offset);
+        source.stop(begin+offset+.38);
+      }
+      return input.stream;
+    };
+  });
+  await widget.locator('[data-ui=record]').click();
+  await page.waitForFunction(()=>document.querySelector('bar-maker').state==='idle');
+  const phrase=await page.evaluate(async()=>{
+    const {sequenceFromABC}=await import('/src/index.js');
+    return sequenceFromABC(document.querySelector('bar-maker').getABC()).notes.map(note=>note.midi);
+  });
+  assert.deepEqual(phrase,[57,66]);
+  console.log('PASS quiet audio travels through the analyser and transcribes the expected pitches');
+
   await page.evaluate(()=>{navigator.mediaDevices.getUserMedia=()=>Promise.reject(new DOMException('Test denial','NotAllowedError'));});
   await widget.locator('[data-ui=record]').click();await page.waitForFunction(()=>document.querySelector('bar-maker').state==='idle');assert.match(await widget.locator('[data-ui=status]').innerText(),/permission was not granted/);
   console.log('PASS denied microphone permission leaves widget ready for another input');

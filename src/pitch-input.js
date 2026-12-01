@@ -1,5 +1,6 @@
 import {PitchDetector} from 'pitchy';
 import {frequencyToMidi} from './music.js';
+import {YinCandidates} from './voice-transcription.js';
 /** Stable monophonic note transitions, rather than treating every detector frame as a note. */
 export class PitchTracker {
   constructor(onNote,{clarity=.9,rms=.012,stable=.04,silence=.06}={}) {
@@ -15,29 +16,92 @@ export class PitchTracker {
     }
   }
 }
-/** Plugin contract: start(audioContext, onFrame) -> Promise; stop() releases all capture. */
-export class PitchyInput {
-  constructor(){this.stream=null;this.frame=null;this.source=null;this.analyser=null;this.generation=0;}
-  async start(context,onFrame) {
-    if(!globalThis.isSecureContext||!navigator.mediaDevices?.getUserMedia)throw new Error('Microphone input needs HTTPS or localhost.');
-    const generation=++this.generation;
-    const stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:{ideal:1},echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
-    if(generation!==this.generation){stream.getTracks().forEach(track=>track.stop());throw new Error('Microphone request cancelled.');}
-    this.stream=stream;this.source=context.createMediaStreamSource(stream);this.analyser=context.createAnalyser();this.analyser.fftSize=2048;
-    this.source.connect(this.analyser);
-    const detector=PitchDetector.forFloat32Array(this.analyser.fftSize),data=new Float32Array(this.analyser.fftSize);
-    const update=()=>{
-      if(generation!==this.generation)return;
-      this.analyser.getFloatTimeDomainData(data);
-      let power=0;for(const sample of data)power+=sample*sample;
-      const rms=Math.sqrt(power/data.length);const [frequency,clarity]=rms>.003?detector.findPitch(data,context.sampleRate):[0,0];
-      onFrame({frequency,clarity,rms,time:context.currentTime-data.length/(2*context.sampleRate)});
-      this.frame=requestAnimationFrame(update);
-    };update();
+/** Plugin contract: start(audioContext, onFrame) -> Promise; stop() releases capture. */
+class MicrophonePitchInput {
+  constructor(createDetector) {
+    this.createDetector = createDetector;
+    this.generation = 0;
   }
+
+  async start(context, onFrame) {
+    if (!globalThis.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+      throw new Error('Microphone input needs HTTPS or localhost.');
+    }
+    const generation = ++this.generation;
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {channelCount: {ideal: 1}, echoCancellation: false, noiseSuppression: false, autoGainControl: false},
+    });
+    if (generation !== this.generation) {
+      stream.getTracks().forEach(track => track.stop());
+      throw new Error('Microphone request cancelled.');
+    }
+    this.stream = stream;
+    this.source = context.createMediaStreamSource(stream);
+    const analyser = context.createAnalyser();
+    this.analyser = analyser;
+    const detector = this.createDetector(context.sampleRate);
+    analyser.fftSize = 2 ** Math.ceil(Math.log2(detector.inputSize));
+    this.source.connect(analyser);
+    const samples = new Float32Array(analyser.fftSize);
+    const window = samples.subarray(samples.length - detector.inputSize);
+    const halfWindow = window.length / (2 * context.sampleRate);
+    let lastTime = -Infinity;
+    const update = () => {
+      if (generation !== this.generation) return;
+      const now = context.currentTime;
+      if (now - lastTime >= .009) {
+        lastTime = now;
+        analyser.getFloatTimeDomainData(samples);
+        onFrame({...detector.analyze(window), time: now - halfWindow});
+      }
+      this.frame = requestAnimationFrame(update);
+    };
+    update();
+  }
+
   stop() {
-    this.generation++;cancelAnimationFrame(this.frame);
-    this.stream?.getTracks().forEach(track=>track.stop());this.stream=null;
-    this.source?.disconnect();this.analyser?.disconnect();this.source=null;this.analyser=null;
+    this.generation++;
+    cancelAnimationFrame(this.frame);
+    this.stream?.getTracks().forEach(track => track.stop());
+    this.stream = null;
+    this.source?.disconnect();
+    this.analyser?.disconnect();
+    this.source = this.analyser = null;
+  }
+}
+
+export class YinInput extends MicrophonePitchInput {
+  constructor() {
+    super(rate => {
+      const detector = new YinCandidates(rate);
+      return {
+        inputSize: detector.inputSize,
+        analyze(samples) {
+          const {rms, candidates} = detector.analyze(samples);
+          const best = candidates[0];
+          return {frequency: best?.frequency || 0, clarity: best?.clarity || 0, rms, candidates};
+        },
+      };
+    });
+  }
+}
+
+/** Legacy detector for hosts that explicitly select it. */
+export class PitchyInput extends MicrophonePitchInput {
+  constructor() {
+    super(rate => {
+      const inputSize = 2048;
+      const detector = PitchDetector.forFloat32Array(inputSize);
+      return {
+        inputSize,
+        analyze(samples) {
+          let power = 0;
+          for (const sample of samples) power += sample * sample;
+          const rms = Math.sqrt(power / inputSize);
+          const [frequency, clarity] = rms > .003 ? detector.findPitch(samples, rate) : [0, 0];
+          return {frequency, clarity, rms};
+        },
+      };
+    });
   }
 }

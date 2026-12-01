@@ -2,7 +2,8 @@ import abcjs from 'abcjs';
 import {styles} from './styles.js';
 import {METERS,configuration,timing,noteLabel,frequencyToMidi,performanceToABC,abcBody,inlineABC} from './music.js';
 import {AudioEngine,sequenceFromABC} from './audio-engine.js';
-import {PitchyInput,PitchTracker} from './pitch-input.js';
+import {YinInput} from './pitch-input.js';
+import {transcribeVoice} from './voice-transcription.js';
 const CODES=['KeyA','KeyW','KeyS','KeyE','KeyD','KeyF','KeyT','KeyG','KeyY','KeyH','KeyU','KeyJ','KeyK','KeyO','KeyL','KeyP','Semicolon'];
 const LABELS=['A','W','S','E','D','F','T','G','Y','H','U','J','K','O','L','P',';'];
 const COLORS=['#a95f38','#548879','#5678a3','#8c6ca3','#9d7241','#527d89','#8a6471','#637d4c','#625c92','#8e6849','#426e74','#8d5361'];
@@ -12,7 +13,8 @@ export class BarMakerElement extends Base {
   constructor() {
     super();this.attachShadow({mode:'open'});this._config=configuration();this._engine=new AudioEngine();this._phase='idle';
     this._generation=0;this._events=[];this._activeNote=null;this._manual=null;this._pressed=new Set();this._source=null;this._raf=null;this._scheduler=null;
-    this.pitchSourceFactory=()=>new PitchyInput();
+    this.pitchSourceFactory=()=>new YinInput();
+    this._clicksByMode={screen:true,computer:true,microphone:false};
     this._keyDown=event=>this._handleKey(event,true);this._keyUp=event=>this._handleKey(event,false);
     this._pageHide=()=>this.cancel();this._blur=()=>this._releaseAll();this._visibility=()=>{if(document.hidden&&this._phase!=='idle')this.cancel();};
   }
@@ -30,7 +32,7 @@ export class BarMakerElement extends Base {
   _fromAttributes() {
     const values={};for(const name of ['meter','tempo','bars','grid'])if(this.hasAttribute(name))values[name]=this.getAttribute(name);
     if(this.hasAttribute('count-in'))values.countIn=this.getAttribute('count-in')!=='false';
-    this.configure(values);if(this.hasAttribute('input-mode'))this._ui.mode.value=this.getAttribute('input-mode');this._keyboard();
+    this.configure(values);if(this.hasAttribute('input-mode'))this._ui.mode.value=this.getAttribute('input-mode');this._syncInputMode();
   }
   _build() {
     this.shadowRoot.innerHTML=`<style>${styles}</style><section class="bar-maker" aria-label="BarMaker melody recorder"><div class="heading"><div><p class="eyebrow">A FEW BARS AT A TIME</p><h2>BarMaker</h2></div><p class="hint">Perform a phrase. Keep the notes.</p></div>
@@ -53,7 +55,9 @@ export class BarMakerElement extends Base {
     for(const name of ['meter','tempo','bars','grid','countIn'])this._ui[name].addEventListener('change',()=>{
       try{this.configure(this._read());this._status('Settings apply to your next take.');}catch(error){this._status(error.message);}
     });
-    for(const name of ['mode','octave'])this._ui[name].onchange=()=>{this._releaseAll();this._keyboard();};
+    this._ui.mode.onchange=()=>{this._releaseAll();this._syncInputMode();};
+    this._ui.octave.onchange=()=>{this._releaseAll();this._keyboard();};
+    this._ui.clicks.onchange=()=>{this._clicksByMode[this._ui.mode.value]=this._ui.clicks.checked;};
     this._ui.record.onclick=()=>this.record();this._ui.stop.onclick=()=>this.stop();this._ui.cancel.onclick=()=>this.cancel();this._ui.play.onclick=()=>this.play();
     this._ui.output.oninput=()=>{if(this._phase==='playing')this.stop();this._render();this._emit();};
     this._ui.copyNotes.onclick=()=>this._copy(this.getNotes());this._ui.copyABC.onclick=()=>this._copy(this.getABC());
@@ -81,6 +85,10 @@ export class BarMakerElement extends Base {
     this._ui.output.readOnly=['preparing','count-in','recording'].includes(this._phase);
   }
   _beats(t=timing(this._config)){this._ui.beats.innerHTML=Array.from({length:t.beats},(_,i)=>`<span class="beat ${i===0?'downbeat':''}" style="--beat-color:${COLORS[i]}" data-beat="${i}">${i+1}</span>`).join('');}
+  _syncInputMode() {
+    this._ui.clicks.checked=this._clicksByMode[this._ui.mode.value] ?? true;
+    this._keyboard();
+  }
   _keyboard() {
     const base=Number(this._ui.octave.value),mode=this._ui.mode.value;this._ui.piano.replaceChildren();
     // Keep the upper key in the advertised supported range (B6).
@@ -96,7 +104,7 @@ export class BarMakerElement extends Base {
       button.onpointerup=event=>this._release(`pointer-${event.pointerId}`);button.onpointercancel=button.onlostpointercapture=event=>this._release(`pointer-${event.pointerId}`);
       this._ui.piano.append(button);
     }
-    this._ui.help.textContent=mode==='microphone'?'Sing one clear note at a time. Use headphones or turn off audible clicks so the microphone hears your voice. Pitch detection is an estimate; check the snippet afterwards.':mode==='computer'?'Focus this widget, then play A W S E D F T G Y H U J K O L P ;. Hold each key for its duration; release for a rest. Short taps snap to one grid step.':'Press and hold the piano keys to perform. Release for rests. Record starts the metronome and, by default, a one-bar count-in.';
+    this._ui.help.textContent=mode==='microphone'?'Sing or hum one note at a time. Use the coloured beats, or enable audible clicks with headphones. Leave a short gap between repeated notes.':mode==='computer'?'Focus this widget, then play A W S E D F T G Y H U J K O L P ;. Hold each key for its duration; release for a rest. Short taps snap to one grid step.':'Press and hold the piano keys to perform. Release for rests. Record starts the metronome and, by default, a one-bar count-in.';
   }
   _handleKey(event,down) {
     if(!down){if(CODES.includes(event.code))this._release(event.code);return;}
@@ -132,16 +140,23 @@ export class BarMakerElement extends Base {
     try {
       this._config=configuration(this._read());this._time=timing(this._config);this._phase='preparing';this._controls();this._releaseAll();this._status('Preparing…');
       const context=await this._engine.ready();if(generation!==this._generation)return;
-      this._engine.stop();this._lastPitch=null;
+      this._engine.stop();this._voiceFrames=null;
       if(this._ui.mode.value==='microphone') {
         this._status('Allow microphone access to sing or hum your snippet.');
         const source=this.pitchSourceFactory();this._source=source;
-        const tracker=new PitchTracker((midi,time)=>{this._lastPitch=midi;this._highlight(midi);this._transition(midi,time);});
+        this._voiceFrames=[];
         await source.start(context,frame=>{
           if(generation!==this._generation)return;
-          tracker.push(frame);this._ui.level.value=Math.min(1,frame.rms*5);
-          if(frame.frequency>65&&frame.frequency<2000&&frame.clarity>.8&&frame.rms>.008){const value=frequencyToMidi(frame.frequency),midi=Math.round(value);this._ui.pitch.textContent=`${noteLabel(midi)} · ${Math.round((value-midi)*100)} cents`;}
-          else this._ui.pitch.textContent='Listening…';
+          this._voiceFrames.push(frame);
+          this._ui.level.value=Math.min(1,frame.rms*5);
+          const value=frequencyToMidi(frame.frequency),midi=Math.round(value);
+          if(midi>=36&&midi<=95&&frame.clarity>=.73&&frame.rms>=.0004) {
+            this._ui.pitch.textContent=`${noteLabel(midi)} · ${Math.round((value-midi)*100)} cents`;
+            this._highlight(midi);
+          } else {
+            this._ui.pitch.textContent='Listening…';
+            this._highlight(null);
+          }
         });
         if(generation!==this._generation){source.stop();return;}
       }
@@ -162,7 +177,7 @@ export class BarMakerElement extends Base {
     const now=this._engine.context.currentTime;
     if(this._phase!=='playing'&&now>=this._end){this.stop();return;}
     const counting=this._phase==='count-in'&&now<this._recordStart;
-    if(!counting&&!this._begun&&this._phase!=='playing'&&now>=this._recordStart){this._begun=true;this._phase='recording';this._status('Recording your performance…');const held=this._manual?.midi??this._lastPitch;if(held!==null&&held!==undefined)this._activeNote={midi:held,start:0};}
+    if(!counting&&!this._begun&&this._phase!=='playing'&&now>=this._recordStart){this._begun=true;this._phase='recording';this._status('Recording your performance…');const held=this._manual?.midi;if(held!==null&&held!==undefined)this._activeNote={midi:held,start:0};}
     const t=this._time||timing(this._config),origin=counting?this._start:this._recordStart;
     const elapsed=Math.max(0,now-origin),bar=Math.floor(elapsed/t.barSeconds),beat=Math.floor(elapsed/t.pulse)%t.beats;
     for(const el of this._ui.beats.children){const active=Number(el.dataset.beat)===beat&&now>=this._start;el.classList.toggle('active',active);if(active)el.setAttribute('aria-current','true');else el.removeAttribute('aria-current');}
@@ -171,7 +186,7 @@ export class BarMakerElement extends Base {
   }
   _cleanup() {
     clearInterval(this._scheduler);this._scheduler=null;cancelAnimationFrame(this._raf);this._raf=null;
-    this._source?.stop();this._source=null;this._releaseAll();this._engine.stop();this._activeNote=null;this._lastPitch=null;
+    this._source?.stop();this._source=null;this._releaseAll();this._engine.stop();this._activeNote=null;this._voiceFrames=null;
     this._ui.level.value=0;this._ui.pitch.textContent='No microphone active';this._highlight(null);
     for(const beat of this._ui.beats.children){beat.classList.remove('active');beat.removeAttribute('aria-current');}
     this._phase='idle';this._controls();
@@ -180,7 +195,17 @@ export class BarMakerElement extends Base {
     if(this._phase==='idle')return;
     if(['preparing','playing'].includes(this._phase)||this._engine.context.currentTime<this._recordStart){this.cancel();return;}
     const end=Math.min(this._engine.context.currentTime,this._end);
-    this._transition(null,end);const events=this._events.slice();this._generation++;this._cleanup();
+    const voiceTake=this._voiceFrames!==null;
+    this._transition(null,end);
+    const events=voiceTake ? transcribeVoice(this._voiceFrames,this._recordStart,end) : this._events.slice();
+    this._generation++;
+    this._cleanup();
+    if(voiceTake&&!events.length) {
+      this._status('No clear notes heard. Try humming closer to the microphone. Your previous snippet is kept.');
+      this._ui.position.textContent='Ready';
+      this._ui.progress.style.width='0%';
+      return;
+    }
     this.setABC(performanceToABC(events,this._config));this._status('Take ready. Check the notes, edit the ABC, or copy this phrase into your tune.');this._ui.position.textContent='Take complete';this._ui.progress.style.width='100%';
   }
   cancel() {
