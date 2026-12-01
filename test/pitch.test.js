@@ -103,3 +103,29 @@ test('voice transcription rejects noise and bridges a brief octave candidate err
   }));
   assert.deepEqual(transcribeVoice(voiced, 0, .48), [{midi: 57, start: 0, end: .48}]);
 });
+
+test('a brief slide is not stretched into a written grid note', () => {
+  const frames = Array.from({length: 61}, (_, i) => ({
+    time: i * .01,
+    frequency: midiFrequency(i < 25 ? 60 : i < 31 ? 61 : 63),
+    clarity: .98,
+    rms: .03,
+  }));
+  const notes = transcribeVoice(frames, 0, .61, .25);
+  assert.deepEqual(notes.map(note => note.midi), [60, 63]);
+  assert.equal(notes[0].end, notes[1].start);
+});
+
+test('a dip in energy separates two hummed attacks at the same pitch', () => {
+  const frames = Array.from({length: 61}, (_, i) => ({
+    time: i * .01,
+    frequency: 440,
+    clarity: .98,
+    rms: i === 30 ? .007 : .03,
+  }));
+  const notes = transcribeVoice(frames, 0, .61, .25);
+  assert.deepEqual(notes, [
+    {midi: 69, start: 0, end: .3},
+    {midi: 69, start: .3, end: .61},
+  ]);
+});

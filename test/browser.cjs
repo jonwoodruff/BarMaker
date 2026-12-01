@@ -60,8 +60,17 @@ const root=path.resolve(__dirname,'..');
 
   // Feed a quiet, timed phrase through the real microphone analyser.
   assert.equal(await widget.locator('[data-ui=clicks]').isChecked(),false);
-  await page.evaluate(()=>{
+  await page.evaluate(async()=>{
     const widget=document.querySelector('bar-maker');
+    const {YinInput}=await import('/src/index.js');
+    const { VoiceModel }=await import('/src/voice-model.js');
+    const track=VoiceModel.prototype.track;
+    VoiceModel.prototype.track=async function(...args) {
+      const frames=await track.apply(this,args);
+      window.voiceModelFrames=frames;
+      return frames;
+    };
+    widget.pitchSourceFactory=()=>new YinInput(widget._voiceAssets());
     navigator.mediaDevices.getUserMedia=async ()=>{
       const context=widget._engine.context;
       const input=context.createMediaStreamDestination();
@@ -85,6 +94,7 @@ const root=path.resolve(__dirname,'..');
     return sequenceFromABC(document.querySelector('bar-maker').getABC()).notes.map(note=>note.midi);
   });
   assert.deepEqual(phrase,[57,66]);
+  assert(await page.evaluate(()=>window.voiceModelFrames?.some(frame=>frame.clarity>.7)));
   console.log('PASS quiet audio travels through the analyser and transcribes the expected pitches');
 
   await page.evaluate(()=>{navigator.mediaDevices.getUserMedia=()=>Promise.reject(new DOMException('Test denial','NotAllowedError'));});

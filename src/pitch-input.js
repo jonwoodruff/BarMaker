@@ -1,6 +1,7 @@
 import {PitchDetector} from 'pitchy';
 import {frequencyToMidi} from './music.js';
 import {YinCandidates} from './voice-transcription.js';
+import {captureVoice} from './voice-model.js';
 /** Stable monophonic note transitions, rather than treating every detector frame as a note. */
 export class PitchTracker {
   constructor(onNote,{clarity=.9,rms=.012,stable=.04,silence=.06}={}) {
@@ -18,8 +19,9 @@ export class PitchTracker {
 }
 /** Plugin contract: start(audioContext, onFrame) -> Promise; stop() releases capture. */
 class MicrophonePitchInput {
-  constructor(createDetector) {
+  constructor(createDetector, voiceAssets) {
     this.createDetector = createDetector;
+    this.voiceAssets = voiceAssets;
     this.generation = 0;
   }
 
@@ -42,6 +44,17 @@ class MicrophonePitchInput {
     const detector = this.createDetector(context.sampleRate);
     analyser.fftSize = 2 ** Math.ceil(Math.log2(detector.inputSize));
     this.source.connect(analyser);
+    if (this.voiceAssets && context.audioWorklet && globalThis.AudioWorkletNode) {
+      try {
+        const capture = await captureVoice(context, this.source, this.voiceAssets);
+        if (generation !== this.generation) {
+          capture.close();
+          return;
+        }
+        this.capture = capture;
+      } catch { /* The live detector remains available without a worklet. */ }
+      if (generation !== this.generation) return;
+    }
     const samples = new Float32Array(analyser.fftSize);
     const window = samples.subarray(samples.length - detector.inputSize);
     const halfWindow = window.length / (2 * context.sampleRate);
@@ -62,6 +75,8 @@ class MicrophonePitchInput {
   stop() {
     this.generation++;
     cancelAnimationFrame(this.frame);
+    this.capture?.close();
+    this.capture = null;
     this.stream?.getTracks().forEach(track => track.stop());
     this.stream = null;
     this.source?.disconnect();
@@ -71,7 +86,7 @@ class MicrophonePitchInput {
 }
 
 export class YinInput extends MicrophonePitchInput {
-  constructor() {
+  constructor(voiceAssets) {
     super(rate => {
       const detector = new YinCandidates(rate);
       return {
@@ -82,7 +97,7 @@ export class YinInput extends MicrophonePitchInput {
           return {frequency: best?.frequency || 0, clarity: best?.clarity || 0, rms, candidates};
         },
       };
-    });
+    }, voiceAssets);
   }
 }
 

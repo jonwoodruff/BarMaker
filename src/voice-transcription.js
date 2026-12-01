@@ -132,7 +132,22 @@ function findContour(frames) {
   });
 }
 
-function stabilizeNotes(contour) {
+function estimateTuning(contour, frames) {
+  let sine = 0, cosine = 0, weight = 0;
+  for (let i = 1; i < contour.length - 1; i++) {
+    const previous = contour[i - 1], pitch = contour[i], next = contour[i + 1];
+    if (pitch === null || previous === null || next === null
+        || Math.abs(pitch - previous) > .22 || Math.abs(next - pitch) > .22) continue;
+    const level = frames[i].rms;
+    sine += Math.sin(2 * Math.PI * pitch) * level;
+    cosine += Math.cos(2 * Math.PI * pitch) * level;
+    weight += level;
+  }
+  return weight && Math.hypot(sine, cosine) / weight > .35
+    ? clamp(Math.atan2(sine, cosine) / (2 * Math.PI), -.27, .27) : 0;
+}
+
+function stabilizeNotes(contour, minimum) {
   const rows = contour.map(pitch => {
     if (pitch === null) return [{pitch, cost: 0}];
     const center = Math.round(pitch);
@@ -141,15 +156,19 @@ function stabilizeNotes(contour) {
       .map(note => ({pitch: note, cost: 1.5 * (note - pitch) ** 2}));
   });
   // Prefer holding the note through vibrato and sliding transitions.
-  return bestPath(rows, (a, b) => a === b || a === null || b === null ? 0 : 2);
+  const changeCost = minimum * 42;
+  return bestPath(rows, (a, b) => a === b || a === null || b === null ? 0 : changeCost);
 }
 
 /** Decode one voice take into unquantized, non-overlapping MIDI note events. */
-export function transcribeVoice(input, start, end) {
+export function transcribeVoice(input, start, end, tickSeconds) {
+  const minimum = tickSeconds ? clamp(tickSeconds * .65, .055, .115) : .1;
   const frames = input.filter(frame => Number.isFinite(frame.time) && Number.isFinite(frame.rms)
     && frame.rms >= 0 && frame.time >= start - .05 && frame.time <= end + .025);
   if (!frames.length || end <= start) return [];
-  const notes = stabilizeNotes(findContour(frames));
+  const contour = findContour(frames);
+  const tuning = estimateTuning(contour, frames);
+  const notes = stabilizeNotes(contour.map(pitch => pitch === null ? null : pitch - tuning), minimum);
   const spans = [];
   const boundaries = frames.map((frame, i) => {
     const previous = frames[i - 1];
@@ -178,5 +197,37 @@ export function transcribeVoice(input, start, end) {
       i--;
     }
   }
-  return spans.filter(span => span.midi !== null && span.end - span.start >= .045);
+  // Brief slides between different notes are part of their transition,
+  // instead of a new note (which the quantizer would stretch to a full tick).
+  for (let i = 1; i < spans.length - 1; i++) {
+    const left = spans[i - 1], middle = spans[i], right = spans[i + 1];
+    if (left.midi !== null && middle.midi !== null && right.midi !== null
+        && middle.end - middle.start < minimum) {
+      left.end = right.start = (middle.start + middle.end) / 2;
+      spans.splice(i--, 1);
+    }
+  }
+
+  const events = [];
+  let frame = 3;
+  for (const span of spans) {
+    if (span.midi === null || span.end - span.start < minimum) continue;
+    let onset = span.start;
+    // A brief drop in energy can mark a repeated syllable even when the
+    // pitch never changes and the detector stays voiced.
+    while (frame < frames.length - 3 && frames[frame].time - start < span.end) {
+      const time = frames[frame].time - start;
+      const rms = frames[frame].rms;
+      const left = Math.max(frames[frame - 3].rms, frames[frame - 2].rms);
+      const right = Math.max(frames[frame + 2].rms, frames[frame + 3].rms);
+      if (time - onset >= minimum && span.end - time >= minimum && rms < .5 * Math.min(left, right)
+          && rms <= frames[frame - 1].rms && rms < frames[frame + 1].rms) {
+        events.push({midi: span.midi, start: onset, end: time});
+        onset = time;
+      }
+      frame++;
+    }
+    events.push({midi: span.midi, start: onset, end: span.end});
+  }
+  return events;
 }

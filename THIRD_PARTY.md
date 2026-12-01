@@ -79,3 +79,7 @@ DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
 USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+
+## SwiftF0 and ONNX Runtime Web
+
+The voice model and runtime are distributed in `voice-v1/`. See `voice-v1/README.txt` for the source revision and the license files beside the assets.

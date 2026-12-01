@@ -4,6 +4,7 @@ import {METERS,configuration,timing,noteLabel,frequencyToMidi,performanceToABC,a
 import {AudioEngine,sequenceFromABC} from './audio-engine.js';
 import {YinInput} from './pitch-input.js';
 import {transcribeVoice} from './voice-transcription.js';
+import {DEFAULT_VOICE_ASSETS,VoiceModel} from './voice-model.js';
 const CODES=['KeyA','KeyW','KeyS','KeyE','KeyD','KeyF','KeyT','KeyG','KeyY','KeyH','KeyU','KeyJ','KeyK','KeyO','KeyL','KeyP','Semicolon'];
 const LABELS=['A','W','S','E','D','F','T','G','Y','H','U','J','K','O','L','P',';'];
 const COLORS=['#a95f38','#548879','#5678a3','#8c6ca3','#9d7241','#527d89','#8a6471','#637d4c','#625c92','#8e6849','#426e74','#8d5361'];
@@ -13,7 +14,8 @@ export class BarMakerElement extends Base {
   constructor() {
     super();this.attachShadow({mode:'open'});this._config=configuration();this._engine=new AudioEngine();this._phase='idle';
     this._generation=0;this._events=[];this._activeNote=null;this._manual=null;this._pressed=new Set();this._source=null;this._raf=null;this._scheduler=null;
-    this.pitchSourceFactory=()=>new YinInput();
+    this.pitchSourceFactory=()=>new YinInput(this._voiceAssets());
+    this._voiceModel=null;
     this._clicksByMode={screen:true,computer:true,microphone:false};
     this._keyDown=event=>this._handleKey(event,true);this._keyUp=event=>this._handleKey(event,false);
     this._pageHide=()=>this.cancel();this._blur=()=>this._releaseAll();this._visibility=()=>{if(document.hidden&&this._phase!=='idle')this.cancel();};
@@ -63,6 +65,10 @@ export class BarMakerElement extends Base {
     this._ui.copyNotes.onclick=()=>this._copy(this.getNotes());this._ui.copyABC.onclick=()=>this._copy(this.getABC());
     this._keyboard();
   }
+  _voiceAssets() {
+    const override=this.getAttribute('voice-assets');
+    return override ? new URL(override,this.ownerDocument.baseURI).href : DEFAULT_VOICE_ASSETS;
+  }
   _read(){return {meter:this._ui.meter.value,tempo:this._ui.tempo.value,bars:this._ui.bars.value,grid:this._ui.grid.value,countIn:this._ui.countIn.checked};}
   configure(values={}) {
     if(this._phase!=='idle')throw new Error('Stop the current take before changing settings.');
@@ -80,9 +86,9 @@ export class BarMakerElement extends Base {
   _status(message){if(this._ui)this._ui.status.textContent=message;}
   _controls() {
     const busy=this._phase!=='idle';this._ui.record.disabled=busy;this._ui.play.disabled=busy;
-    this._ui.stop.disabled=!busy;this._ui.cancel.disabled=!['preparing','count-in','recording'].includes(this._phase);
+    this._ui.stop.disabled=!busy||this._phase==='transcribing';this._ui.cancel.disabled=!['preparing','count-in','recording','transcribing'].includes(this._phase);
     for(const el of this.shadowRoot.querySelectorAll('.settings input,.settings select'))el.disabled=busy;
-    this._ui.output.readOnly=['preparing','count-in','recording'].includes(this._phase);
+    this._ui.output.readOnly=['preparing','count-in','recording','transcribing'].includes(this._phase);
   }
   _beats(t=timing(this._config)){this._ui.beats.innerHTML=Array.from({length:t.beats},(_,i)=>`<span class="beat ${i===0?'downbeat':''}" style="--beat-color:${COLORS[i]}" data-beat="${i}">${i+1}</span>`).join('');}
   _syncInputMode() {
@@ -159,6 +165,9 @@ export class BarMakerElement extends Base {
           }
         });
         if(generation!==this._generation){source.stop();return;}
+        if(source.capture && globalThis.Worker && !this._voiceModel?.worker) {
+          try{this._voiceModel=new VoiceModel(this._voiceAssets());}catch{this._voiceModel=null;}
+        }
       }
       this._events=[];this._activeNote=null;
       this._start=context.currentTime+.16;this._recordStart=this._start+(this._config.countIn?this._time.barSeconds:0);this._end=this._recordStart+this._time.barSeconds*this._config.bars;
@@ -191,25 +200,49 @@ export class BarMakerElement extends Base {
     for(const beat of this._ui.beats.children){beat.classList.remove('active');beat.removeAttribute('aria-current');}
     this._phase='idle';this._controls();
   }
-  stop() {
-    if(this._phase==='idle')return;
+  async stop() {
+    if(this._phase==='idle'||this._phase==='transcribing')return;
     if(['preparing','playing'].includes(this._phase)||this._engine.context.currentTime<this._recordStart){this.cancel();return;}
-    const end=Math.min(this._engine.context.currentTime,this._end);
-    const voiceTake=this._voiceFrames!==null;
+    const start=this._recordStart,end=Math.min(this._engine.context.currentTime,this._end);
+    const frames=this._voiceFrames;
+    const capture=frames && this._voiceModel?.worker ? this._source?.capture?.take(start,end) : null;
+    const tick=this._time.tickSeconds;
     this._transition(null,end);
-    const events=voiceTake ? transcribeVoice(this._voiceFrames,this._recordStart,end) : this._events.slice();
-    this._generation++;
+    let events=this._events.slice();
+    const generation=++this._generation;
     this._cleanup();
-    if(voiceTake&&!events.length) {
-      this._status('No clear notes heard. Try humming closer to the microphone. Your previous snippet is kept.');
-      this._ui.position.textContent='Ready';
-      this._ui.progress.style.width='0%';
-      return;
+
+    if(frames) {
+      if(capture) {
+        this._phase='transcribing';this._controls();
+        this._status('Transcribing your voice…');
+        this._ui.position.textContent='Transcribing';
+        try {
+          const estimates=await this._voiceModel.track(capture);
+          if(generation!==this._generation)return;
+          events=transcribeVoice(estimates,start,end,tick);
+        } catch { /* Fall back to the original pitch estimates on this take. */ }
+        if(generation!==this._generation)return;
+        this._phase='idle';this._controls();
+      }
+      if(!events.length) events=transcribeVoice(frames,start,end,tick);
+      if(!events.length) {
+        this._status('No clear notes heard. Try humming closer to the microphone. Your previous snippet is kept.');
+        this._ui.position.textContent='Ready';
+        this._ui.progress.style.width='0%';
+        return;
+      }
     }
-    this.setABC(performanceToABC(events,this._config));this._status('Take ready. Check the notes, edit the ABC, or copy this phrase into your tune.');this._ui.position.textContent='Take complete';this._ui.progress.style.width='100%';
+    this.setABC(performanceToABC(events,this._config));
+    this._status('Take ready. Check the notes, edit the ABC, or copy this phrase into your tune.');
+    this._ui.position.textContent='Take complete';this._ui.progress.style.width='100%';
   }
   cancel() {
-    this._generation++;if(!this._ui)return;this._cleanup();this._ui.position.textContent='Ready';this._ui.progress.style.width='0%';this._status('Stopped. Your previous snippet is kept.');
+    this._generation++;
+    this._voiceModel?.close();this._voiceModel=null;
+    if(!this._ui)return;
+    this._cleanup();this._ui.position.textContent='Ready';this._ui.progress.style.width='0%';
+    this._status('Stopped. Your previous snippet is kept.');
   }
   async play() {
     if(this._phase!=='idle')return;

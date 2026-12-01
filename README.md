@@ -17,7 +17,7 @@ Open the localhost URL printed by Vite. `index.html` is the complete demo. For a
 npm run build
 ```
 
-The build produces `dist/bar-maker.js` (ES module) and `dist/bar-maker.iife.js` (plain browser script), with abcjs and Pitchy bundled. No CDN, soundfont, or network API is used at runtime.
+The build produces `dist/bar-maker.js` (ES module) and `dist/bar-maker.iife.js` (plain browser script), with abcjs and Pitchy bundled. Copy the adjacent `dist/voice-v1/` directory for the microphone model. It loads from your own site when voice recording begins. No CDN, soundfont, or network API is used.
 
 ## Drop it into another website
 
@@ -49,9 +49,11 @@ Computer keys map chromatically from the selected range: `A W S E D F T G Y H U 
 
 ## Voice input and pitch plugins
 
-The default `YinInput` estimates several plausible pitches from each microphone frame using YIN's normalized difference function. When the take ends, two passes choose a continuous pitch path and segment it into stable notes before rhythm quantization. The method takes inspiration from [pYIN](https://www.eecs.qmul.ac.uk/~simond/pub/2014/MauchDixon-PYIN-ICASSP2014.pdf) and [Tony](https://www.eecs.qmul.ac.uk/~simond/pub/2015/MauchEtAl-TENOR2015-Tony.pdf). A local signal estimate lets soft notes through, and context helps prevent a momentary pitch wobble from becoming an extra note. The supported range is C2–B6. This works on one voice at a time. Leave a short gap between repeated notes and review the resulting ABC.
+The default voice input uses [SwiftF0](https://github.com/lars76/swift-f0) to estimate the pitch of the recorded phrase in a local WebAssembly worker. A note decoder accounts for slight tuning differences, looks for repeated attacks, and uses the rhythm grid to distinguish short slides from written notes. It supports one voice, from C2 to B6. Review the resulting ABC.
 
-Microphone input requires HTTPS or localhost. Audio is analysed in the browser and released when the take ends or is cancelled. The visual metronome stays on, and audible clicks are off by default in voice mode to avoid speaker bleed. Use headphones if you enable them. If no clear pitch is heard, the previous snippet is preserved. Hardware latency and room noise can still affect the result.
+The live pitch indicator uses YIN while you record. It also provides a fallback if the model or audio capture worklet cannot run. Plain script builds look for the model assets beside the script. With ES module embeds, set `voice-assets` on `<bar-maker>` to the URL of the published `voice-v1/` directory (including the trailing slash). For example, use `<bar-maker voice-assets="/assets/barmaker/voice-v1/"></bar-maker>`. The model and single-threaded runtime are about 4.8 MB before compression. They are served with the application and microphone audio is never sent to the server.
+
+Microphone input requires HTTPS or localhost. Microphone tracks are released when the take ends or is cancelled. Samples are kept in memory only while they are being transcribed. The visual metronome stays on, and audible clicks are off by default in voice mode to avoid speaker bleed. Use headphones if you enable them. If no clear pitch is heard, the previous snippet is preserved. Hardware latency and room noise can still affect the result.
 
 Replace the pitch source without changing the widget:
 
@@ -68,7 +70,7 @@ widget.pitchSourceFactory = () => ({
 });
 ```
 
-The detector must report silence (zero frequency/volume) as well as notes. Plugin frames go through the same phrase decoder. Tests cover low volume, vibrato, octave jumps, rearticulated notes, noise, and a simulated browser microphone. The legacy Pitchy detector remains available to hosts that explicitly select it.
+The detector must report silence (zero frequency/volume) as well as notes. Plugin frames go through the same phrase decoder. Tests cover low volume, vibrato, octave jumps, rearticulated notes, noise, and a simulated browser microphone. The legacy Pitchy detector remains available to hosts that explicitly select it. The browser test also sends a quiet phrase through the worklet and actual WASM model.
 
 ## Component API
 
